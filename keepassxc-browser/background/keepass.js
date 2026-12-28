@@ -71,6 +71,7 @@ keepass.updateCredentials = async function(tab, args = []) {
             return CreationError.REFERENCES;
         }
 
+        await keepassClient.waitForLateResponse();
         const taResponse = await keepass.testAssociation(tab);
         if (!taResponse) {
             browserAction.showDefault(tab);
@@ -126,6 +127,7 @@ keepass.retrieveCredentials = async function(tab, args = []) {
         const [ url, submiturl, triggerUnlock = false, httpAuth = false ] = args;
         const taResponse = await keepass.testAssociation(tab, [ false, triggerUnlock ]);
         if (!taResponse) {
+            keepass.previousDatabaseHash = ''; // The page needs an update when the database is available again
             browserAction.showDefault(tab);
             return [];
         }
@@ -336,29 +338,24 @@ keepass.getDatabaseHash = async function(tab, args = []) {
 
     const [ enableTimeout = false, triggerUnlock = false ] = args;
     const kpAction = kpActions.GET_DATABASE_HASH;
-    const [ nonce, incrementedNonce ] = keepassClient.getNonces();
+    const nonce = keepassClient.getNonce();
 
     const messageData = {
         action: kpAction,
         connectedKeys: Object.keys(keepass.keyRing) // This will be removed in the future
     };
 
-    const encrypted = keepassClient.encrypt(messageData, nonce);
-    if (encrypted.length <= 0) {
+    if (!keepass.serverPublicKey) {
         keepass.handleError(tab, kpErrors.PUBLIC_KEY_NOT_FOUND);
         keepass.updateDatabaseHashToContent();
         return keepass.databaseHash;
     }
 
     try {
-        const request = keepassClient.buildRequest(
-            kpAction,
-            keepassClient.encrypt(messageData, nonce),
-            nonce,
-            keepass.clientID,
-            triggerUnlock,
-        );
-        const response = await keepassClient.sendNativeMessage(request, enableTimeout);
+        const request = keepassClient.buildRequest(kpAction, nonce, triggerUnlock);
+        const sentMessage = keepassClient.sendNativeMessage(request, messageData);
+        const incrementedNonce = keepassClient.incrementedNonce(sentMessage.request.nonce);
+        const response = await sentMessage.getResponse(enableTimeout);
         if (response.message && response.nonce) {
             const res = keepassClient.decrypt(response.message, response.nonce);
             if (!res) {
@@ -404,6 +401,7 @@ keepass.getDatabaseHash = async function(tab, args = []) {
             keepass.isConnected = false;
             keepass.handleError(tab, kpErrors.TIMEOUT_OR_NOT_CONNECTED);
         } else {
+            keepass.isKeePassXCAvailable = true;
             keepass.handleError(tab, response.errorCode, response.error);
         }
         return keepass.databaseHash;
@@ -421,22 +419,18 @@ keepass.changePublicKeys = async function(tab, enableTimeout = false, connection
 
     const kpAction = kpActions.CHANGE_PUBLIC_KEYS;
     const key = nacl.util.encodeBase64(keepass.keyPair.publicKey);
-    const [ nonce, incrementedNonce ] = keepassClient.getNonces();
-    keepass.clientID = nacl.util.encodeBase64(nacl.randomBytes(keepassClient.keySize));
+    const nonce = keepassClient.getNonce();
 
     const request = {
         action: kpAction,
         publicKey: key,
         nonce: nonce,
-        clientID: keepass.clientID
+        clientID: nacl.util.encodeBase64(nacl.randomBytes(keepassClient.keySize))
     };
 
     try {
-        const response = await keepassClient.sendNativeMessage(request, enableTimeout, connectionTimeout);
-        keepass.setcurrentKeePassXCVersion(response.version);
-        keepass.updateFeaturesList(response.version);
-
-        if (!keepassClient.verifyKeyResponse(response, key, incrementedNonce)) {
+        const response = await keepassClient.sendNativeMessage(request).getResponse(enableTimeout, connectionTimeout);
+        if (!keepass.usePublicKeys(request, response)) {
             if (tab && tabs.getTabFromId(tab.id)) {
                 keepass.handleError(tab, kpErrors.KEY_CHANGE_FAILED);
             }
@@ -445,13 +439,27 @@ keepass.changePublicKeys = async function(tab, enableTimeout = false, connection
             return false;
         }
 
-        keepass.isKeePassXCAvailable = true;
-        console.log(`${EXTENSION_NAME}: Server public key: ${nacl.util.encodeBase64(keepass.serverPublicKey)}`);
         return true;
     } catch (err) {
         logError(`changePublicKeys failed: ${err}`);
         return false;
     }
+};
+
+// Takes the received keys into use. A key pair is replaced only after a reset, so the request always has the current one.
+keepass.usePublicKeys = function(request, response) {
+    keepass.setcurrentKeePassXCVersion(response.version);
+    keepass.updateFeaturesList(response.version);
+
+    const incrementedNonce = keepassClient.incrementedNonce(request.nonce);
+    if (!keepassClient.verifyKeyResponse(response, request.publicKey, incrementedNonce)) {
+        return false;
+    }
+
+    keepass.clientID = request.clientID;
+    keepass.isKeePassXCAvailable = true;
+    console.log(`${EXTENSION_NAME}: Server public key: ${nacl.util.encodeBase64(keepass.serverPublicKey)}`);
+    return true;
 };
 
 keepass.lockDatabase = async function(tab) {
@@ -489,6 +497,7 @@ keepass.lockDatabase = async function(tab) {
 
 keepass.getDatabaseGroups = async function(tab) {
     try {
+        await keepassClient.waitForLateResponse();
         const taResponse = await keepass.testAssociation(tab, [ false ]);
         if (!taResponse) {
             browserAction.showDefault(tab);
@@ -829,6 +838,7 @@ keepass.disableAutomaticReconnect = function() {
 };
 
 keepass.reconnect = async function(tab = null, connectionTimeout = 1500) {
+    keepassClient.resetConnection(true);
     if (page?.settings?.connectionMethod === ConnectionMethod.WEBSOCKET) {
         await keepassClient.connectToWebSocket();
     } else {
@@ -976,24 +986,50 @@ keepass.handleError = function(tab, errorCode, errorMessage = '') {
 };
 
 keepass.updatePopup = function() {
-    if (page && tabs.tabList.length > 0) {
+    if (page && tabs.tabList.size > 0) {
         browserAction.showDefault();
     }
+};
+
+// Updates the state after a late response. No timeouts are used, so this cannot trigger itself again.
+keepass.resumeConnection = async function(request, response) {
+    if (request.action === kpActions.CHANGE_PUBLIC_KEYS && !keepass.usePublicKeys(request, response)) {
+        return;
+    }
+
+    await keepass.updateStatus(false);
 };
 
 // Updates the database hashes to content script
 keepass.updateDatabase = async function() {
     keepass.associated.value = false;
     keepass.associated.hash = null;
+    keepass.previousDatabaseHash = null; // Pages need an update even if the hash stays the same
     page.clearAllLogins();
 
-    await keepass.testAssociation(null, [ true ]);
+    await keepass.updateStatus(true);
+};
+
+// Updates the database state to the popup and pages
+keepass.updateStatus = async function(enableTimeout) {
+    // The popup uses the same tab
+    await keepass.testAssociation({ id: tabs.currentTabId }, [ enableTimeout ]);
 
     keepass.updatePopup();
-    keepass.updateDatabaseHashToContent();
+
+    // Pages request the credentials again after an update. Avoid a second access confirmation if nothing has changed.
+    if (!keepass.databaseHash || keepass.databaseHash !== keepass.previousDatabaseHash) {
+        keepass.updateDatabaseHashToContent();
+    }
+
+    // Update the popup if it is open
+    browser.runtime.sendMessage({ action: 'database_updated' }).catch(() => {});
 };
 
 keepass.updateDatabaseHashToContent = async function() {
+    const hash = { old: keepass.previousDatabaseHash, new: keepass.databaseHash };
+    keepass.previousDatabaseHash = keepass.databaseHash;
+
     try {
         // Get all active tabs from all windows
         const currentWindowTabs = await browser.tabs.query({ active: true, currentWindow: true, discarded: false });
@@ -1005,15 +1041,13 @@ keepass.updateDatabaseHashToContent = async function() {
                 // Send message to content script
                 browser.tabs.sendMessage(tab.id, {
                     action: 'check_database_hash',
-                    hash: { old: keepass.previousDatabaseHash, new: keepass.databaseHash },
+                    hash: hash,
                     connected: keepass.isKeePassXCAvailable
                 }).catch((err) => {
                     logError('No content script available for this tab.');
                 });
             }
         }
-
-        keepass.previousDatabaseHash = keepass.databaseHash;
     } catch (err) {
         logError(`updateDatabaseHashToContent failed: ${err}`);
     }
