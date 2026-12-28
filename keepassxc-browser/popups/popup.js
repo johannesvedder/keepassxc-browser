@@ -159,6 +159,13 @@ const sendMessageToTab = async function(message) {
         });
     });
 
+    // Database state has changed when the popup is open
+    browser.runtime.onMessage.addListener((message) => {
+        if (message?.action === 'database_updated') {
+            browser.runtime.sendMessage({ action: 'get_status', args: [ true, false, true ] }).then(statusResponse);
+        }
+    });
+
     statusResponse(await browser.runtime.sendMessage({
         action: 'get_status'
     }).catch((err) => {

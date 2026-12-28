@@ -25,7 +25,8 @@ kpxcEvent.showStatus = async function(tab, configured, internalPoll, forceShowDe
     }
 
     const currentTab = tabs.getTabFromId(tab.id);
-    const errorMessage = currentTab?.errorMessage ?? undefined;
+    const errorMessage = currentTab?.errorMessage
+        ?? (keepass.isKeePassXCAvailable ? undefined : kpErrors.getError(kpErrors.TIMEOUT_OR_NOT_CONNECTED));
     const usernameFieldDetected = currentTab?.usernameFieldDetected ?? false;
     const iframeDetected = currentTab?.iframeDetected ?? false;
 
@@ -83,6 +84,8 @@ kpxcEvent.onGetStatus = async function(tab, args = []) {
             if (!response) {
                 return kpxcEvent.showStatus(tab, false);
             }
+        } else if (!keepass.isKeePassXCAvailable) {
+            keepass.previousDatabaseHash = ''; // The page needs an update when the database is available again
         }
 
         const configured = await keepass.isConfigured();
@@ -94,7 +97,13 @@ kpxcEvent.onGetStatus = async function(tab, args = []) {
 };
 
 kpxcEvent.onReconnect = async function(tab) {
-    const configured = await keepass.reconnect(tab);
+    // All frames of a page can request this at the same time, and each new connection would cancel the previous one
+    if (!kpxcEvent.reconnecting) {
+        kpxcEvent.reconnecting = keepass.reconnect(tab);
+        setTimeout(() => (kpxcEvent.reconnecting = null), keepassClient.messageTimeout);
+    }
+
+    const configured = await kpxcEvent.reconnecting;
     if (configured) {
         browser.tabs.sendMessage(tab?.id, {
             action: 'redetect_fields'
